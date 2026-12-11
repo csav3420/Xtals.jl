@@ -231,11 +231,12 @@ set_paths(joinpath(dirname(pathof(Xtals)), "..", "test", "data"))
         ref_centroids = sort(
             [round.(m.centroid_cart, digits=4) for m in ref_mols], by=x->x[3]
         )
+        # Bottom and top layers are complete molecular pairs (Δz = 0.10 Å each): no split layer
         expected_centroids = [
-            [-4.6281, -9.3872, 10.0501],
-            [-11.4318, -0.4829, 13.7004],
-            [-10.3761, -7.2278, 13.8006],
-            [-5.6838, 0.6297, 15.6328],
+            [-5.6838, -2.6423, 10.9161],
+            [-4.6281, -9.3872, 11.0162],
+            [-11.4318, -0.4829, 14.6666],
+            [-10.3761, -7.2278, 14.7668],
         ]
         expected_centroids_sorted = sort(expected_centroids, by=x->x[3])
         for (c_calc, c_exp) in zip(ref_centroids, expected_centroids_sorted)
@@ -262,9 +263,83 @@ set_paths(joinpath(dirname(pathof(Xtals)), "..", "test", "data"))
         c_cart = Cart(ref_slab.atoms.coords, ref_slab.box).x
         min_z = minimum(c_cart[3, :])
         max_z = maximum(c_cart[3, :])
-        @test isapprox(min_z, 6.7908, atol=1e-3)
-        @test isapprox(max_z, 18.8464, atol=1e-3)
-        @test isapprox(max_z - min_z, 12.0556, atol=1e-3)
+        @test isapprox(min_z, 7.7570, atol=1e-3)
+        @test isapprox(max_z, 17.9259, atol=1e-3)
+        @test isapprox(max_z - min_z, 10.1689, atol=1e-3)
+        @test is_symmetric_slab(ref_slab)
+    end
+
+    @testset "Symmetric Terminations" begin
+        for (name, n_per_mol) in [("aspirin.cif", 21), ("paracetamol.cif", 20)]
+            xtal = Crystal(name)
+            infer_bonds!(xtal, true)
+            for hkl in [(1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 0)]
+                h_layer = Xtals.precompute_slab_geometry(xtal, hkl).u3_rot[3]
+                terms = get_terminations(xtal, hkl)
+                @test all(0.0 .<= terms .< h_layer)
+                for t_idx in 1:length(terms)
+                    slabs = make_slab(xtal, hkl; termination=t_idx, layers=2)
+                    for (k, slab) in enumerate(slabs)
+                        # top and bottom faces related by a normal-flipping symmetry operation
+                        @test is_symmetric_slab(slab)
+                        # only whole molecules
+                        @test slab.atoms.n % n_per_mol == 0
+                        @test check_slab_distances(slab) >= 1.4
+                        # thickness rounded up: at least k repeat units of centroids
+                        cz = [m.centroid_cart[3] for m in detect_molecules(slab)]
+                        @test maximum(cz) - minimum(cz) >= (k - 1) * h_layer - 1e-6
+                    end
+                end
+            end
+        end
+
+        aspirin = Crystal("aspirin.cif")
+        infer_bonds!(aspirin, true)
+
+        # Regression: the cut lies in a gap, so the bottom molecular pair of (1,1,0) is not split
+        slab_110 = make_slab(aspirin, (1, 1, 0); termination=1, layers=1)[1]
+        cz = sort([m.centroid_cart[3] for m in detect_molecules(slab_110)])
+        @test cz[2] - cz[1] < 0.5
+        @test cz[end] - cz[end - 1] < 0.5
+
+        # symmetric=false: integer number of repeat units
+        for k in 1:3
+            @test make_slab(aspirin, (0, 0, 1); layers=k, symmetric=false)[k].atoms.n ==
+                84 * k
+        end
+
+        # Paracetamol (1,1,0), termination 2: a full repeat unit is NOT symmetric,
+        # the symmetric slab adds one extra molecular layer
+        paracetamol = Crystal("paracetamol.cif")
+        infer_bonds!(paracetamol, true)
+        asym = make_slab(paracetamol, (1, 1, 0); termination=2, layers=1, symmetric=false)[1]
+        sym = make_slab(paracetamol, (1, 1, 0); termination=2, layers=1)[1]
+        @test !is_symmetric_slab(asym)
+        @test is_symmetric_slab(sym)
+        @test sym.atoms.n > asym.atoms.n
+
+        # Explicit (bottom, top) terminations are honoured, including top index < bottom index
+        cuts = get_terminations(aspirin, (0, 0, 1))
+        h_001 = Xtals.precompute_slab_geometry(aspirin, (0, 0, 1)).u3_rot[3]
+        for (tb, tt) in [(1, 2), (2, 1), (3, 1)]
+            slab = make_slab(aspirin, (0, 0, 1); termination=(tb, tt), layers=1)[1]
+            thickness = slab.box.f_to_c[3, 3] - 2 * 10.0
+            expected = cuts[tt] + h_001 - cuts[tb]
+            expected = expected <= 0 ? expected + h_001 : expected
+            @test isapprox(thickness, expected, atol=1e-6)
+            @test slab.atoms.n % 21 == 0
+        end
+
+        # Symmetry-based termination equivalence (2_1 screw / glide relate cuts half a period apart)
+        @test are_terminations_equivalent(aspirin, (0, 0, 1), cuts[1], cuts[3])
+        @test !are_terminations_equivalent(aspirin, (0, 0, 1), cuts[1], cuts[2])
+
+        # Polar direction (Pnn2 along c): no normal-flipping operation -> warning, integer repeat units
+        pnn2 = Crystal("xtal_w_tabs.cif"; remove_duplicates=true)
+        @test isempty(Xtals.precompute_slab_geometry(pnn2, (0, 0, 1)).flip_shifts)
+        @test_logs (:warn, r"polar direction") match_mode = :any make_slab(
+            pnn2, (0, 0, 1); layers=1, keep_molecules_whole=false
+        )
     end
 
     @testset "Error Handling & Input Validation" begin

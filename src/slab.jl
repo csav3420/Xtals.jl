@@ -255,23 +255,6 @@ function detect_molecules(crystal::Crystal)
     return molecules
 end
 
-"""
-    are_terminations_equivalent(crystal::Crystal, hkl::Tuple{Int, Int, Int},
-                                z1::Float64, z2::Float64; tol::Float64=0.2) -> Bool
-
-Determine if two surface cut shifts z1 and z2 produce structurally identical surface cuts
-via direct 3D profile matching.
-
-# Mathematical Formulation
-For candidate cuts z1 and z2, project molecular centroids along rotated surface normal z:
-    z_rel,m = mod((R * c_m)_3 - z_cut, h_layer) in [0, h_layer)
-
-Construct sorted signature profiles:
-    P(z_cut) = sort([(z_rel,m, species_sig_m)])
-
-Return `true` if and only if P(z1) and P(z2) match in species sequence and relative heights
-within distance tolerance `tol` (direct 3D translational equivalence).
-"""
 # Private helper to parse top and bottom termination indices from single/tuple/keyword options
 function _parse_terminations(
     termination::Union{Int, Tuple{Int, Int}},
@@ -291,35 +274,27 @@ function _parse_terminations(
     return t_bot, t_top
 end
 
+# Periodic distance between two heights modulo h
+_periodic_dist(a::Float64, b::Float64, h::Float64) = abs(mod(a - b + h / 2, h) - h / 2)
+
+"""
+    are_terminations_equivalent(crystal::Crystal, hkl::Tuple{Int, Int, Int},
+                                z1::Float64, z2::Float64; tol::Float64=0.2) -> Bool
+
+Determine whether two bottom-surface cuts z1 and z2 (heights along the rotated (h,k,l) normal)
+expose symmetry-equivalent surfaces.
+
+# Mathematical Formulation
+A crystal symmetry operation g that preserves the surface normal acts on heights as
+    z -> z + s_g  (mod h_layer)
+and maps the half-crystal above cut z1 onto the half-crystal above z1 + s_g. Hence
+    z1 ≡ z2  <=>  ∃ g: |z2 - z1 - s_g| < tol  (mod h_layer)
+with the shifts s_g detected geometrically (`_surface_symmetry_shifts`). This accounts for
+molecular orientation, not only for the height profile.
+"""
 function are_terminations_equivalent(geom, z1::Float64, z2::Float64; tol::Float64=0.2)
     h_layer = geom.u3_rot[3]
-    n_mols = length(geom.molecules)
-
-    profiles1 = Vector{Tuple{Float64, Symbol}}()
-    profiles2 = Vector{Tuple{Float64, Symbol}}()
-    sizehint!(profiles1, n_mols)
-    sizehint!(profiles2, n_mols)
-
-    if !isempty(geom.molecules)
-        for mol in geom.molecules
-            c_rot_z = (geom.R * mol.centroid_cart)[3]
-            sp_sig = Symbol(join(sort(string.(mol.species))))
-
-            push!(profiles1, (mod(c_rot_z - z1, h_layer), sp_sig))
-            push!(profiles2, (mod(c_rot_z - z2, h_layer), sp_sig))
-        end
-    end
-
-    sort!(profiles1; by=x -> (x[1], x[2]))
-    sort!(profiles2; by=x -> (x[1], x[2]))
-
-    for i in 1:length(profiles1)
-        if profiles1[i][2] != profiles2[i][2] ||
-            abs(profiles1[i][1] - profiles2[i][1]) > tol
-            return false
-        end
-    end
-    return true
+    return any(s -> _periodic_dist(z2, z1 + s, h_layer) < tol, geom.keep_shifts)
 end
 
 function are_terminations_equivalent(
@@ -330,21 +305,12 @@ function are_terminations_equivalent(
 end
 
 """
-    get_terminations(crystal::Crystal, hkl::Tuple{Int, Int, Int};
-                     tol::Float64=0.5, unique_only::Bool=false, nonpolar_only::Bool=false) -> Vector{Float64}
+    _termination_cuts(crystal, geom; tol=0.5) -> Vector{Float64}
 
-Identify distinct molecular surface termination plane heights along the (h,k,l) surface normal.
-- If `unique_only=true`, filter out structurally equivalent terminations using `are_terminations_equivalent`.
-- If `nonpolar_only=true`, filter out polar surface terminations (|mu_z| > 1e-3).
+Cut heights in [0, h_layer) lying in the middle of the gaps between molecular layers
+(centroid clusters, or atomic clusters if the crystal has no detected molecules), sorted ascending.
 """
-function get_terminations(
-    crystal::Crystal,
-    hkl::Tuple{Int, Int, Int};
-    tol::Float64=0.5,
-    unique_only::Bool=false,
-    nonpolar_only::Bool=false,
-)
-    geom = precompute_slab_geometry(crystal, hkl)
+function _termination_cuts(crystal::Crystal, geom; tol::Float64=0.5)
     R = geom.R
     h_layer = geom.u3_rot[3]
 
@@ -352,63 +318,111 @@ function get_terminations(
     z_heights = Float64[]
     if !isempty(geom.molecules)
         for mol in geom.molecules
-            c_rot = R * mol.centroid_cart
-            push!(z_heights, mod(c_rot[3], h_layer))
+            push!(z_heights, mod((R * mol.centroid_cart)[3], h_layer))
         end
     else
-        f_to_c_orig = crystal.box.f_to_c
+        coords_cart = Cart(crystal.atoms.coords, crystal.box).x
         for i in 1:crystal.atoms.n
-            r_rot = R * (f_to_c_orig * crystal.atoms.coords.xf[:, i])
-            push!(z_heights, mod(r_rot[3], h_layer))
+            push!(z_heights, mod((R * coords_cart[:, i])[3], h_layer))
         end
     end
+    isempty(z_heights) && return Float64[]
     sort!(z_heights)
 
-    # Step 2: Agglomerative height clustering within distance tolerance `tol`
-    clustered = Float64[]
-    if !isempty(z_heights)
-        current_cluster = [z_heights[1]]
-        for i in 2:length(z_heights)
-            if (z_heights[i] - current_cluster[end]) <= tol
-                push!(current_cluster, z_heights[i])
-            else
-                push!(clustered, sum(current_cluster) / length(current_cluster))
-                current_cluster = [z_heights[i]]
-            end
+    # Step 2: Agglomerative height clustering within distance tolerance `tol` -> (z_low, z_high)
+    clusters = Tuple{Float64, Float64}[]
+    lo = hi = z_heights[1]
+    for z in z_heights[2:end]
+        if z - hi <= tol
+            hi = z
+        else
+            push!(clusters, (lo, hi))
+            lo = hi = z
         end
-        push!(clustered, sum(current_cluster) / length(current_cluster))
+    end
+    push!(clusters, (lo, hi))
+
+    # Step 3: Merge first and last cluster across the periodic boundary z = 0 ≡ h_layer
+    if length(clusters) > 1 && (clusters[1][1] + h_layer) - clusters[end][2] <= tol
+        last_cl = pop!(clusters)
+        clusters[1] = (last_cl[1] - h_layer, clusters[1][2])
     end
 
-    filtered_terms = clustered
-    if unique_only && length(clustered) > 1
-        unique_terms = Float64[clustered[1]]
-        for i in 2:length(clustered)
-            is_equiv = false
-            for u_term in unique_terms
-                if are_terminations_equivalent(geom, clustered[i], u_term; tol=tol)
-                    is_equiv = true
-                    break
-                end
-            end
-            if !is_equiv
-                push!(unique_terms, clustered[i])
+    # Step 4: Cut in the middle of the gap *below* each layer, so no layer is split by the cut
+    cuts = Float64[]
+    n_cl = length(clusters)
+    for i in 1:n_cl
+        prev_hi = i == 1 ? clusters[end][2] - h_layer : clusters[i - 1][2]
+        cut = mod(0.5 * (prev_hi + clusters[i][1]), h_layer)
+        push!(cuts, h_layer - cut < 1e-8 ? 0.0 : cut)
+    end
+    return sort!(cuts)
+end
+
+"""
+    get_terminations(crystal::Crystal, hkl::Tuple{Int, Int, Int};
+                     tol::Float64=0.5, unique_only::Bool=false, nonpolar_only::Bool=false,
+                     symmetric::Bool=true) -> Vector{Float64}
+
+Identify distinct molecular surface termination cuts along the (h,k,l) surface normal.
+
+Molecular centroids are clustered into layers (heights within `tol`); each returned value is a
+cut height in [0, h_layer) placed in the middle of the gap below one layer, so the
+termination with index `i` exposes exactly one complete molecular layer at the bottom surface.
+- If `unique_only=true`, drop cuts that are symmetry-equivalent (`are_terminations_equivalent`).
+- If `nonpolar_only=true`, drop cuts whose 1-layer slab is polar (|mu_z| > 1e-3); the test slab is
+  built with the given `symmetric` setting.
+"""
+function get_terminations(
+    crystal::Crystal,
+    hkl::Tuple{Int, Int, Int};
+    tol::Float64=0.5,
+    unique_only::Bool=false,
+    nonpolar_only::Bool=false,
+    symmetric::Bool=true,
+)
+    geom = precompute_slab_geometry(crystal, hkl)
+    return get_terminations(
+        crystal,
+        hkl,
+        geom;
+        tol=tol,
+        unique_only=unique_only,
+        nonpolar_only=nonpolar_only,
+        symmetric=symmetric,
+    )
+end
+
+function get_terminations(
+    crystal::Crystal,
+    hkl::Tuple{Int, Int, Int},
+    geom;
+    tol::Float64=0.5,
+    unique_only::Bool=false,
+    nonpolar_only::Bool=false,
+    symmetric::Bool=true,
+)
+    cuts = _termination_cuts(crystal, geom; tol=tol)
+
+    filtered_terms = cuts
+    if unique_only && length(cuts) > 1
+        unique_terms = Float64[cuts[1]]
+        for c in cuts[2:end]
+            if !any(u -> are_terminations_equivalent(geom, c, u; tol=0.2), unique_terms)
+                push!(unique_terms, c)
             end
         end
         filtered_terms = unique_terms
     end
 
-    # Step 4: Optional nonpolar_only filtering
+    # Optional nonpolar_only filtering
     if nonpolar_only && has_charges(crystal)
-        nonpolar_terms = Float64[]
-        for t_val in filtered_terms
+        return filter(filtered_terms) do t_val
             test_slab = construct_single_slab(
-                crystal, hkl, geom, 1; termination=1, shift=t_val
+                crystal, hkl, geom, 1; term_shift=t_val, symmetric=symmetric, tol=tol
             )
-            if !is_polar_surface(test_slab)
-                push!(nonpolar_terms, t_val)
-            end
+            return !is_polar_surface(test_slab)
         end
-        return nonpolar_terms
     end
 
     return filtered_terms
@@ -433,6 +447,27 @@ function check_slab_distances(slab::Crystal; min_dist::Float64=0.7)
         end
     end
     return min_d
+end
+
+"""
+    is_symmetric_slab(slab::Crystal; tol::Float64=0.3) -> Bool
+
+Return `true` if the slab is mapped onto itself by a symmetry operation that flips the surface
+normal z (inversion centre, in-plane 2-fold axis, or mirror/glide plane parallel to the surface),
+i.e. its top and bottom surfaces are structurally equivalent. Operations are detected
+geometrically (Cartesian tolerance `tol`, Å). Requires a slab whose third cell vector is along z
+(`orthogonalize_z=true`, the default of `make_slab`).
+"""
+function is_symmetric_slab(slab::Crystal; tol::Float64=0.3)
+    f_to_c = slab.box.f_to_c
+    c_to_f = slab.box.c_to_f
+    for (W, _) in _find_symmetry_ops(slab; tol=tol)
+        Wc = f_to_c * W * c_to_f
+        if isapprox(Wc[3, :], [0.0, 0.0, -1.0]; atol=1e-2)
+            return true
+        end
+    end
+    return false
 end
 
 """
@@ -563,12 +598,163 @@ function enumerate_supercell_grid_points(N::Matrix{Int})
 end
 
 """
-    precompute_slab_geometry(crystal::Crystal, hkl::Tuple{Int, Int, Int}) -> NamedTuple
+    _maps_onto(Wxf, t, xf, species, groups, f_to_c, tol) -> Bool
+
+Check whether the transformed fractional coordinates `Wxf .+ t` coincide (modulo lattice
+translations, Cartesian tolerance `tol`) with the original atoms `xf` of identical species.
+"""
+function _maps_onto(
+    Wxf::AbstractMatrix{Float64},
+    t::AbstractVector{Float64},
+    xf::AbstractMatrix{Float64},
+    species::AbstractVector{Symbol},
+    groups::Dict{Symbol, Vector{Int}},
+    f_to_c::AbstractMatrix{Float64},
+    tol::Float64,
+)
+    tol2 = tol^2
+    for i in 1:size(xf, 2)
+        y1 = Wxf[1, i] + t[1]
+        y2 = Wxf[2, i] + t[2]
+        y3 = Wxf[3, i] + t[3]
+        found = false
+        for k in groups[species[i]]
+            d1 = y1 - xf[1, k]
+            d2 = y2 - xf[2, k]
+            d3 = y3 - xf[3, k]
+            d1 -= round(d1)
+            d2 -= round(d2)
+            d3 -= round(d3)
+            cx = f_to_c[1, 1] * d1 + f_to_c[1, 2] * d2 + f_to_c[1, 3] * d3
+            cy = f_to_c[2, 1] * d1 + f_to_c[2, 2] * d2 + f_to_c[2, 3] * d3
+            cz = f_to_c[3, 1] * d1 + f_to_c[3, 2] * d2 + f_to_c[3, 3] * d3
+            if cx^2 + cy^2 + cz^2 < tol2
+                found = true
+                break
+            end
+        end
+        found || return false
+    end
+    return true
+end
+
+"""
+    _find_symmetry_ops(xf, species, f_to_c; tol=0.3) -> Vector{Tuple{Matrix{Int}, Vector{Float64}}}
+
+Geometric space-group operation search for a P1 structure (CIF symmetry operations are discarded
+on conversion to P1, so they are re-detected here).
+
+# Algorithm
+1. **Lattice point group**: enumerate integer matrices W in {-1,0,1}^(3x3) with |det W| = 1
+   that preserve the metric tensor G = f_to_c' * f_to_c (W' G W ≈ G).
+2. **Translations**: for each W, map an anchor atom of the rarest species onto every atom of the
+   same species; each candidate t = x_j - W x_anchor is accepted if *all* atoms map onto atoms of
+   the same species within Cartesian distance `tol` (nearest periodic image).
+
+Returns all operations (W, t) with x' = W x + t in fractional coordinates.
+"""
+function _find_symmetry_ops(
+    xf::AbstractMatrix{Float64},
+    species::AbstractVector{Symbol},
+    f_to_c::AbstractMatrix{Float64};
+    tol::Float64=0.3,
+)
+    ops = Tuple{Matrix{Int}, Vector{Float64}}[]
+    n = size(xf, 2)
+    n == 0 && return ops
+
+    G = f_to_c' * f_to_c
+    g_tol = 1e-2 * maximum(abs.(G))
+
+    groups = Dict{Symbol, Vector{Int}}()
+    for (i, s) in enumerate(species)
+        push!(get!(groups, s, Int[]), i)
+    end
+    anchor_species = first(sort(collect(keys(groups)); by=s -> length(groups[s])))
+    anchor_group = groups[anchor_species]
+    anchor = anchor_group[1]
+
+    W = zeros(Int, 3, 3)
+    for entries in Iterators.product(ntuple(_ -> -1:1, 9)...)
+        for idx in 1:9
+            W[idx] = entries[idx]
+        end
+        abs(round(Int, det(W))) == 1 || continue
+        maximum(abs.(W' * G * W - G)) <= g_tol || continue
+
+        Wxf = W * xf
+        for j in anchor_group
+            t = xf[:, j] - Wxf[:, anchor]
+            t .-= floor.(t)
+            if _maps_onto(Wxf, t, xf, species, groups, f_to_c, tol)
+                push!(ops, (copy(W), t))
+            end
+        end
+    end
+    return ops
+end
+
+function _find_symmetry_ops(crystal::Crystal; tol::Float64=0.3)
+    return _find_symmetry_ops(
+        crystal.atoms.coords.xf, crystal.atoms.species, crystal.box.f_to_c; tol=tol
+    )
+end
+
+# Periodic de-duplication of heights modulo period h
+function _unique_mod(vals::Vector{Float64}, h::Float64; tol::Float64=0.05)
+    out = Float64[]
+    for v in vals
+        vm = mod(v, h)
+        if h - vm < tol
+            vm = 0.0
+        end
+        if !any(u -> abs(mod(vm - u + h / 2, h) - h / 2) < tol, out)
+            push!(out, vm)
+        end
+    end
+    return sort!(out)
+end
+
+"""
+    _surface_symmetry_shifts(ops, f_to_c, R, h) -> (flip_shifts, keep_shifts)
+
+Classify crystal symmetry operations (W, t) by their action on the rotated surface normal z:
+- **normal-flipping** (Wc[3,:] ≈ [0,0,-1]): z -> -z + c_g; returns the set of c_g mod h.
+  A slab bounded by cuts z_bot and z_top is mapped onto itself (top face ≡ bottom face) iff
+  z_bot + z_top ≡ c_g (mod h).
+- **normal-preserving** (Wc[3,:] ≈ [0,0,+1]): z -> z + s; returns the set of s mod h.
+  Two bottom terminations z1, z2 are equivalent iff z2 ≡ z1 + s (mod h).
+where Wc = R * f_to_c * W * inv(f_to_c) * R' is the operation in the surface Cartesian frame.
+"""
+function _surface_symmetry_shifts(
+    ops, f_to_c::AbstractMatrix{Float64}, R::AbstractMatrix{Float64}, h::Float64
+)
+    c_to_f = inv(f_to_c)
+    flip = Float64[]
+    keep = Float64[0.0]
+    for (W, t) in ops
+        Wc = R * f_to_c * W * c_to_f * R'
+        c = (R * (f_to_c * t))[3]
+        if isapprox(Wc[3, :], [0.0, 0.0, -1.0]; atol=1e-2)
+            push!(flip, c)
+        elseif isapprox(Wc[3, :], [0.0, 0.0, 1.0]; atol=1e-2)
+            push!(keep, c)
+        end
+    end
+    return _unique_mod(flip, h), _unique_mod(keep, h)
+end
+
+"""
+    precompute_slab_geometry(crystal::Crystal, hkl::Tuple{Int, Int, Int}; symprec::Float64=0.3) -> NamedTuple
 
 Precomputes primitive surface basis matrix `M`, lattice rotation matrix `R`,
-rotated surface cell vectors `u1_rot`, `u2_rot`, `u3_rot`, and whole molecular clusters.
+rotated surface cell vectors `u1_rot`, `u2_rot`, `u3_rot`, whole molecular clusters, and the
+surface-normal symmetry shifts `flip_shifts` / `keep_shifts` (see `_surface_symmetry_shifts`)
+detected geometrically with Cartesian tolerance `symprec`.
 """
-function precompute_slab_geometry(crystal::Crystal, hkl::Tuple{Int, Int, Int})
+function precompute_slab_geometry(
+    crystal::Crystal, hkl::Tuple{Int, Int, Int}; symprec::Float64=0.3
+)
     f_to_c = crystal.box.f_to_c
     M = surface_basis(hkl; f_to_c=f_to_c)
     u1 = f_to_c * M[:, 1]
@@ -582,7 +768,40 @@ function precompute_slab_geometry(crystal::Crystal, hkl::Tuple{Int, Int, Int})
 
     molecules = detect_molecules(crystal)
 
-    return (M=M, R=R, u1_rot=u1_rot, u2_rot=u2_rot, u3_rot=u3_rot, molecules=molecules)
+    ops = _find_symmetry_ops(crystal; tol=symprec)
+    flip_shifts, keep_shifts = _surface_symmetry_shifts(ops, f_to_c, R, u3_rot[3])
+
+    return (
+        M=M,
+        R=R,
+        u1_rot=u1_rot,
+        u2_rot=u2_rot,
+        u3_rot=u3_rot,
+        molecules=molecules,
+        flip_shifts=flip_shifts,
+        keep_shifts=keep_shifts,
+    )
+end
+
+"""
+    _symmetric_top_cut(geom, z_bot, min_thickness) -> Union{Nothing, Float64}
+
+Return the lowest top cut z_top >= z_bot + min_thickness for which the slab [z_bot, z_top] is
+mapped onto itself by a normal-flipping crystal symmetry operation (z -> -z + c_g), i.e.
+    z_top = c_g - z_bot + m * h_layer,   m ∈ Z.
+Returns `nothing` if the (h,k,l) direction has no normal-flipping operation (polar direction).
+"""
+function _symmetric_top_cut(geom, z_bot::Float64, min_thickness::Float64)
+    isempty(geom.flip_shifts) && return nothing
+    h_layer = geom.u3_rot[3]
+    target = z_bot + min_thickness - 1e-3
+    best = Inf
+    for c_g in geom.flip_shifts
+        base = c_g - z_bot
+        m = ceil((target - base) / h_layer)
+        best = min(best, base + m * h_layer)
+    end
+    return best
 end
 
 """
@@ -590,7 +809,18 @@ end
 
 Constructs a single 3D surface slab for a given layer count `k_layer` under `geom`.
 
-This guarantees exact 3D monoclinic/triclinic lattice vector alignment with zero atom overlaps.
+The slab contains every periodic copy of each molecule (or atom, if molecules are not kept whole)
+whose centroid lies in the half-open interval [z_bot, z_top) along the rotated surface normal:
+- `z_bot` = bottom termination cut (+ `shift`).
+- `z_top`:
+  - explicit top termination (`termination=(bot, top)`, `termination_top`, or a
+    `term_shift=(s_bot, s_top)` tuple): z_top = s_top + shift + k_layer * h_layer
+    (raised by h_layer if it would not lie above z_bot);
+  - otherwise, if `symmetric=true` and the direction is non-polar: the first cut at or above
+    z_bot + k_layer * h_layer making top and bottom faces symmetry-equivalent (`_symmetric_top_cut`);
+  - otherwise: z_bot + k_layer * h_layer (an integer number of repeat units).
+
+`term_shift::Float64` sets only the bottom cut height.
 """
 function construct_single_slab(
     crystal::Crystal,
@@ -611,36 +841,46 @@ function construct_single_slab(
     orthogonalize_z::Bool=true,
     orthogonalize::Bool=false,
     keep_molecules_whole::Bool=true,
+    symmetric::Bool=true,
 )
-    # Parse bottom and top termination indices
-    t_bot, t_top = _parse_terminations(termination, termination_bottom, termination_top)
-
-    # Step 1: Determine total cell height including top and bottom vacuum padding
     h_layer = geom.u3_rot[3]
     Nz = k_layer
 
+    # Step 1: Resolve bottom (and optionally explicit top) termination cut heights
+    explicit_top = false
     s_bot = 0.0
     s_top = 0.0
     if term_shift isa Tuple{Float64, Float64}
         s_bot, s_top = term_shift
+        explicit_top = true
     elseif term_shift isa Float64
         s_bot = term_shift
-        s_top = term_shift
     else
-        terminations = get_terminations(crystal, hkl; tol=tol)
+        t_bot, t_top = _parse_terminations(termination, termination_bottom, termination_top)
+        explicit_top = termination isa Tuple || termination_top !== nothing
+        terminations = _termination_cuts(crystal, geom; tol=tol)
         if !isempty(terminations)
-            idx_bot = mod1(t_bot, length(terminations))
-            idx_top = mod1(t_top, length(terminations))
-            s_bot = terminations[idx_bot]
-            s_top = terminations[idx_top]
+            s_bot = terminations[mod1(t_bot, length(terminations))]
+            s_top = terminations[mod1(t_top, length(terminations))]
         end
     end
 
-    shift_bot = s_bot + shift
-    shift_top = s_top + shift
+    z_bot = s_bot + shift
+    sym_top = if (symmetric && !explicit_top)
+        _symmetric_top_cut(geom, z_bot, Nz * h_layer)
+    else
+        nothing
+    end
+    z_top = if explicit_top
+        zt = s_top + shift + Nz * h_layer
+        zt <= z_bot + 1e-6 ? zt + h_layer : zt
+    elseif sym_top !== nothing
+        sym_top
+    else
+        z_bot + Nz * h_layer
+    end
 
-    delta_shift = shift_top - shift_bot
-    total_slab_z = Nz * h_layer + delta_shift
+    total_slab_z = z_top - z_bot
     total_cell_z = total_slab_z + 2.0 * vacuum
 
     # Step 2: Construct supercell lattice vectors under requested orthogonalization mode
@@ -672,88 +912,63 @@ function construct_single_slab(
         [(rx, ry) for rx in 0:(Nx - 1) for ry in 0:(Ny - 1)]
     end
     n_in_plane = length(grid_pts)
+    n_rep_est = ceil(Int, total_slab_z / h_layer) + 1
 
-    # Memory pre-allocation (sizehint!)
     slab_species = Symbol[]
     slab_coords_cart = Vector{Float64}[]
     slab_charges = Float64[]
     slab_edges = Tuple{Int, Int}[]
 
+    # Periodic copies kz of a point at height zc whose height zc + kz*h lies in [z_bot, z_top)
+    in_slab_copies(zc) = filter(
+        kz -> (z_bot - 1e-8 <= zc + kz * h_layer < z_top - 1e-8),
+        floor(Int, (z_bot - zc) / h_layer):ceil(Int, (z_top - zc) / h_layer),
+    )
+
     if keep_molecules_whole && !isempty(geom.molecules)
-        total_atoms_est = sum(length(m.species) for m in geom.molecules) * n_in_plane * Nz
+        total_atoms_est =
+            sum(length(m.species) for m in geom.molecules) * n_in_plane * n_rep_est
         sizehint!(slab_species, total_atoms_est)
         sizehint!(slab_coords_cart, total_atoms_est)
         sizehint!(slab_charges, total_atoms_est)
 
         for mol in geom.molecules
             c_rot = geom.R * mol.centroid_cart
-            z_rel = c_rot[3] - shift_bot
-            shift_z = floor(z_rel / h_layer)
+            rel_rot = geom.R * mol.relative_coords_cart
 
-            # Step 4: Calculate 3D lattice vector wrapping shift -shift_z * u3_rot for whole molecules
-            c_base = c_rot - shift_z * geom.u3_rot
-            z_mod = c_base[3] - shift_bot
-
-            max_kz = delta_shift > 1e-5 ? Nz : (Nz - 1)
-            for (rx, ry) in grid_pts, kz in 0:max_kz
-                if kz == Nz && z_mod > delta_shift + 1e-5
-                    continue
-                end
-
-                c_cell = c_base + rx * geom.u1_rot + ry * geom.u2_rot + kz * geom.u3_rot
-                c_centered = [c_cell[1], c_cell[2], z_mod + kz * h_layer + vacuum]
+            # Step 3: Place every periodic copy of the whole molecule whose centroid is inside the slab
+            for kz in in_slab_copies(c_rot[3]), (rx, ry) in grid_pts
+                c_cell = c_rot + rx * geom.u1_rot + ry * geom.u2_rot + kz * geom.u3_rot
+                c_centered = [c_cell[1], c_cell[2], c_cell[3] - z_bot + vacuum]
 
                 offset = length(slab_species)
-
                 for i in 1:length(mol.species)
                     push!(slab_species, mol.species[i])
                     push!(slab_charges, mol.charges[i])
-                    r_atom = c_centered + geom.R * mol.relative_coords_cart[:, i]
-                    push!(slab_coords_cart, r_atom)
+                    push!(slab_coords_cart, c_centered + rel_rot[:, i])
                 end
 
-                # Step 5: Re-map local molecular bond edges to global slab atom indices in slab_crystal.bonds
+                # Step 4: Re-map local molecular bond edges to global slab atom indices
                 for (lu, lv) in mol.edges
                     push!(slab_edges, (offset + lu, offset + lv))
                 end
             end
         end
     else
-        total_atoms_est = crystal.atoms.n * n_in_plane * Nz
+        total_atoms_est = crystal.atoms.n * n_in_plane * n_rep_est
         sizehint!(slab_species, total_atoms_est)
         sizehint!(slab_coords_cart, total_atoms_est)
-        if has_charges(crystal)
-            sizehint!(slab_charges, total_atoms_est)
-        end
+        has_charges(crystal) && sizehint!(slab_charges, total_atoms_est)
 
-        # Step 6: Fallback for atomic cut mode: apply 3D lattice shift -shift_z * u3_rot to individual atoms
+        # Step 5: Atomic cut mode: same interval rule applied to individual atoms
         coords_cart_orig = Cart(crystal.atoms.coords, crystal.box).x
-        r_rot_base = [geom.R * coords_cart_orig[:, i] for i in 1:crystal.atoms.n]
-
-        max_rz = delta_shift > 1e-5 ? Nz : (Nz - 1)
-        for (rx, ry) in grid_pts, rz in 0:max_rz
-            grid_shift = rx * geom.u1_rot + ry * geom.u2_rot
-            for i in 1:crystal.atoms.n
-                r_rot = r_rot_base[i]
-                z_rel = r_rot[3] - shift_bot
-                shift_z = floor(z_rel / h_layer)
-                r_base = r_rot - shift_z * geom.u3_rot + grid_shift
-                z_mod = r_base[3] - shift_bot
-
-                if rz == Nz && z_mod > delta_shift + 1e-5
-                    continue
-                end
-
-                r_rot_centered = [
-                    r_base[1] + rz * geom.u3_rot[1],
-                    r_base[2] + rz * geom.u3_rot[2],
-                    z_mod + rz * h_layer + vacuum,
-                ]
+        for i in 1:crystal.atoms.n
+            r_rot = geom.R * coords_cart_orig[:, i]
+            for kz in in_slab_copies(r_rot[3]), (rx, ry) in grid_pts
+                r_cell = r_rot + rx * geom.u1_rot + ry * geom.u2_rot + kz * geom.u3_rot
                 push!(slab_species, crystal.atoms.species[i])
-                if has_charges(crystal)
-                    push!(slab_charges, crystal.charges.q[i])
-                end
-                push!(slab_coords_cart, r_rot_centered)
+                has_charges(crystal) && push!(slab_charges, crystal.charges.q[i])
+                push!(slab_coords_cart, [r_cell[1], r_cell[2], r_cell[3] - z_bot + vacuum])
             end
         end
     end
@@ -799,7 +1014,10 @@ end
                       tol::Float64=0.5,
                       orthogonalize_z::Bool=true,
                       orthogonalize::Bool=false,
-                      keep_molecules_whole::Bool=true) -> Vector{Crystal}
+                      keep_molecules_whole::Bool=true,
+                      near_square::Bool=false,
+                      max_supercell_det::Int=24,
+                      symmetric::Bool=true) -> Vector{Crystal}
 
 Construct surface slabs for Miller indices (h, k, l) returning a `Vector{Crystal}` containing
 all generated intermediate layer slabs (from 1 layer up to N_max layers).
@@ -821,6 +1039,16 @@ all generated intermediate layer slabs (from 1 layer up to N_max layers).
 - `keep_molecules_whole::Bool`: Preserve intact molecules across surface cuts (default: `true`).
 - `near_square::Bool`: Construct a pure-integer near-square surface supercell (gamma ≈ 90°, ||w1|| ≈ ||w2||) with zero artificial strain (default: `false`).
 - `max_supercell_det::Int`: Maximum supercell area multiplication factor for near-square search (default: `24`).
+- `symmetric::Bool`: Choose the top cut so that top and bottom surfaces are symmetry-equivalent
+  (related by an inversion centre, 2-fold axis or mirror/glide plane that flips the surface normal).
+  The slab thickness is rounded *up* to the first symmetric cut at or above the requested number of
+  repeat units, so a symmetric slab may contain extra molecular layers. Ignored when a top termination
+  is given explicitly (`termination=(bot, top)` or `termination_top`). For polar directions without
+  such an operation a warning is emitted and an integer number of repeat units is used (default: `true`).
+
+# Terminations
+`termination = i` selects the i-th cut of `get_terminations(crystal, hkl)` as the bottom surface;
+each cut lies in the gap below one molecular layer, so surface layers are never split.
 """
 function make_slab(
     crystal::Crystal,
@@ -841,6 +1069,7 @@ function make_slab(
     keep_molecules_whole::Bool=true,
     near_square::Bool=false,
     max_supercell_det::Int=24,
+    symmetric::Bool=true,
 )
     # Step 1: Input validation guard clauses for vacuum, dimensions, and layer counts
     if vacuum < 0.0
@@ -864,17 +1093,24 @@ function make_slab(
     # Parse bottom and top termination indices
     t_bot, t_top = _parse_terminations(termination, termination_bottom, termination_top)
 
+    explicit_top = termination isa Tuple || termination_top !== nothing
+
     # Calculate termination shifts ONCE at top-level
-    terminations = get_terminations(crystal, hkl; tol=tol)
+    terminations = _termination_cuts(crystal, geom; tol=tol)
     term_shift_bot = 0.0
     term_shift_top = 0.0
     if !isempty(terminations)
-        idx_bot = mod1(t_bot, length(terminations))
-        idx_top = mod1(t_top, length(terminations))
-        term_shift_bot = terminations[idx_bot]
-        term_shift_top = terminations[idx_top]
+        term_shift_bot = terminations[mod1(t_bot, length(terminations))]
+        term_shift_top = terminations[mod1(t_top, length(terminations))]
     end
-    term_shift_tuple = (term_shift_bot, term_shift_top)
+    # Only an explicitly requested top termination fixes the top cut; otherwise it is chosen
+    # per layer count in construct_single_slab (symmetric or integer repeat units)
+    term_shift_arg = explicit_top ? (term_shift_bot, term_shift_top) : term_shift_bot
+
+    if symmetric && !explicit_top && isempty(geom.flip_shifts)
+        @warn "No symmetry operation flips the $(hkl) surface normal (polar direction): " *
+            "top and bottom surfaces cannot be made equivalent. Using an integer number of repeat units."
+    end
 
     # Step 2: Calculate lateral surface supercell
     L1 = norm(geom.u1_rot)
@@ -930,11 +1166,12 @@ function make_slab(
             termination_bottom=termination_bottom,
             termination_top=termination_top,
             shift=shift,
-            term_shift=term_shift_tuple,
+            term_shift=term_shift_arg,
             tol=tol,
             orthogonalize_z=orthogonalize_z,
             orthogonalize=orthogonalize,
             keep_molecules_whole=keep_molecules_whole,
+            symmetric=symmetric,
         )
     end
 
@@ -1058,7 +1295,7 @@ function tasker_type(
     crystal::Crystal, hkl::Tuple{Int, Int, Int}; tol::Float64=1e-3, dz_tol::Float64=0.8
 )
     if !has_charges(crystal) || iszero(crystal.charges.q)
-        slabs = make_slab(crystal, hkl; vacuum=10.0, layers=1)
+        slabs = make_slab(crystal, hkl; vacuum=10.0, layers=1, symmetric=false)
         return is_polar_surface(slabs[1]; tol=tol) ? :Type_III : :Type_I
     end
 
